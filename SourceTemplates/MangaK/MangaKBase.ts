@@ -7,7 +7,6 @@ import {
     MangaProviding,
     PagedResults,
     Tag,
-    Response,
     SearchRequest,
     SearchResultsProviding,
     SourceManga,
@@ -20,7 +19,9 @@ import {
 } from '@paperback/types'
 import type {
     HomeResponse,
-    VersionResponse,
+    ApiResponse,
+    MangaContent,
+    MangaDetails,
     Pagination as PaginationMetadata,
     GenresResponse,
     SearchResponse,
@@ -30,6 +31,39 @@ import type {
 } from '@template/MangaK/interfaces'
 import { URLBuilder } from '../../src/UrlBuilder'
 import Fuse from 'fuse.js/basic'
+import { resolveChapterNumbers } from './ChapterUtils'
+
+// Convert 1997-12-31T00:00:00.000Z to "Dec 31, 1997" or "Today" or "Yesterday" or "3 days ago"
+const toShortDisplayDate = (dateString?: string | null): string | undefined => {
+    if (!dateString) return undefined
+
+    const date = new Date(dateString)
+
+    if (isNaN(date.getTime())) return undefined
+
+    const now = new Date()
+    const diffInMs = now.getTime() - date.getTime()
+    const diffInMinutes = Math.floor(diffInMs / (1000 * 60))
+    const diffInDays = Math.floor(diffInMinutes / (60 * 24))
+
+    if (diffInMinutes < 1) {
+        return 'Just now'
+    } else if (diffInMinutes < 60) {
+        return `${diffInMinutes} minutes ago`
+    } else if (diffInMinutes < 60 * 24) {
+        const hours = Math.floor(diffInMinutes / 60)
+        return `${hours} hour${hours > 1 ? 's' : ''} ago`
+    }
+    else if (diffInDays === 0) {
+        return 'Today'
+    } else if (diffInDays === 1) {
+        return 'Yesterday'
+    } else if (diffInDays < 7) {
+        return `${diffInDays} days ago`
+    } else {
+        return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+    }
+}
 
 const TAG_SECTIONS = [
     // <option value="newest">Recently Added</option><option value="popular">Most Followed</option><option value="rating">Highest Rating</option><option value="views_today">Most Viewed: Today</option><option value="views_7days">Most Viewed: 7 Days</option><option value="views_30days">Most Viewed: 30 Days</option><option value="views">Most Viewed: All Time</option><option value="chapters">Most Chapters</option><option value="alphabetical">A-Z</option>
@@ -188,14 +222,6 @@ const SEARCH_FIELDS = [
 const CONTENT_RATINGS = ['safe', 'suggestive', 'erotica', 'pornographic'] as const
 const BLOCKED_GENRES = ['adult', 'mature', 'hentai']
 
-interface MangaContent {
-    genres?: { name: string, slug: string }[]
-    isAdult?: boolean | null
-    contentRating?: string | null
-    is_adult?: boolean | null
-    content_rating?: string | null
-}
-
 export abstract class MangaKBase
     implements
         MangaProviding,
@@ -280,20 +306,15 @@ export abstract class MangaKBase
         return index < 0 ? CONTENT_RATINGS.length - 1 : index
     }
 
-    // undefined = field absent (unknown, needs details), null = undetermined
-    private rawContentRating(manga: MangaContent): string | null | undefined {
-        return manga.contentRating !== undefined ? manga.contentRating : manga.content_rating
-    }
-
     private isAllowed(manga: MangaContent, maximum: number, filterGenres: boolean): boolean {
-        const rating = this.rawContentRating(manga)
+        const rating = manga.content_rating
         if (rating != null) {
             const index = CONTENT_RATINGS.findIndex((option) => option === rating.toLowerCase())
             // Unrecognized ratings are treated as the most restrictive.
             return (index < 0 ? CONTENT_RATINGS.length - 1 : index) <= maximum
         }
         // Undetermined rating: the adult flag imposes an erotica floor.
-        if ((manga.isAdult ?? manga.is_adult) === true && maximum < 2) return false
+        if (manga.is_adult === true && maximum < 2) return false
         if (filterGenres && manga.genres?.some((genre) =>
             BLOCKED_GENRES.includes(genre.name.trim().toLowerCase()) ||
             BLOCKED_GENRES.includes(genre.slug.trim().toLowerCase())
@@ -304,38 +325,31 @@ export abstract class MangaKBase
     }
 
     private async filterContent<T extends MangaContent & { slug: string }>(
-        items: T[],
-        buildId?: string
+        items: T[]
     ): Promise<T[]> {
         const maximum = await this.maximumContentRating()
         const filterGenres = await this.genreContentRatingFiltering()
         if (maximum >= CONTENT_RATINGS.length - 1 && !filterGenres) return items
 
         const needsDetails = (item: T): boolean =>
-            this.rawContentRating(item) === undefined ||
-            (this.rawContentRating(item) === null && filterGenres && !item.genres)
-        const sharedBuildId = buildId ?? (items.some(needsDetails)
-            ? await this.fetchBuildId()
-            : undefined)
+            item.content_rating === undefined ||
+            (item.content_rating === null && filterGenres && !item.genres)
         const allowed = await Promise.all(items.map(async (item) => {
             // Some listings omit the content rating or genres; validate against the details.
             const manga: MangaContent = needsDetails(item)
-                ? (await this.fetchNextData<MangaResponse>(`${item.slug}.json`, sharedBuildId))
-                      .pageProps.initialManga
+                ? await this.fetchManga(item.slug)
                 : item
             return this.isAllowed(manga, maximum, filterGenres)
         }))
         return items.filter((_, index) => allowed[index])
     }
 
-    // Caching buildId is unfortunately not possible because the buildId regularly changes
-    // buildId: string | null = null
     sections = {
         hero: {
             extractor: (
-                data: HomeResponse['pageProps']
+                data: HomeResponse['data']
             ): PartialSourceManga[] => {
-                return data.heroItems.map((item) =>
+                return data.hero.map((item) =>
                     App.createPartialSourceManga({
                         mangaId: item.slug,
                         title: item.name,
@@ -353,16 +367,18 @@ export abstract class MangaKBase
         },
         trending: {
             extractor: (
-                data: HomeResponse['pageProps']
+                data: HomeResponse['data']
             ): PartialSourceManga[] => {
-                return data.trendingItems.map((item) =>
+                return data.trending.map((item) =>
                     App.createPartialSourceManga({
                         mangaId: item.slug,
                         title: item.name,
                         image: item.cover,
                         subtitle: [
-                            item.displayRating ? `⭐ ${item.displayRating}` : undefined,
-                            item.displayViews ? `🔥 ${item.displayViews}` : undefined
+                            item.rating != null ? `\u2b50 ${item.rating}` : undefined,
+                            (item.views ?? item.stats?.views) != null
+                                ? `\ud83d\udd25 ${item.views ?? item.stats?.views}`
+                                : undefined
                         ].filter(Boolean).join(' ') || undefined
                     })
                 )
@@ -379,14 +395,14 @@ export abstract class MangaKBase
         },
         popular: {
             extractor: (
-                data: HomeResponse['pageProps']
+                data: HomeResponse['data']
             ): PartialSourceManga[] => {
-                return data.popularItems.map((item) =>
+                return data.popular.map((item) =>
                     App.createPartialSourceManga({
                         mangaId: item.slug,
                         title: item.name,
                         image: item.cover,
-                        subtitle: item.displayUpdatedShort
+                        subtitle: toShortDisplayDate(item.updated_at) ?? undefined
                     })
                 )
             },
@@ -402,14 +418,16 @@ export abstract class MangaKBase
         },
         latest: {
             extractor: (
-                data: HomeResponse['pageProps']
+                data: HomeResponse['data']
             ): PartialSourceManga[] => {
                 return data.latest.items.map((item) =>
                     App.createPartialSourceManga({
                         mangaId: item.slug,
                         title: item.name,
                         image: item.cover,
-                        subtitle: `${item.displayUpdatedShort} Ch. ${item.latestChapters[0]?.slug.split('-')[1] ?? 'N/A'}`
+                        subtitle: item.latest_chapters?.[0]
+                            ? item.latest_chapters[0].name
+                            : (toShortDisplayDate(item.updated_at) ?? item.status)
                     })
                 )
             },
@@ -440,70 +458,52 @@ export abstract class MangaKBase
             interceptRequest: async (request) => {
                 request.headers = {
                     ...request.headers,
+                    origin: this.baseUrl,
                     referer: `${this.baseUrl}/`
                 }
                 return request
             },
             interceptResponse: async (response) => {
-                if (
-                    (response.status >= 400 && response.status < 500) ||
-                    (response.data &&
-                        'success' in JSON.parse(response.data) &&
-                        JSON.parse(response.data).success === false)
-                ) {
-                    const data = JSON.parse(response.data ?? '{}')
-                    throw new Error(
-                        data.message ||
-                            `Request failed with status ${response.status}`
-                    )
+                if (response.status >= 400) {
+                    let message: string | undefined
+                    try {
+                        message = JSON.parse(response.data ?? '{}').message
+                    } catch {
+                        // Error responses may contain an HTML challenge rather than JSON.
+                    }
+                    throw new Error(message || `Request failed with status ${response.status}`)
                 }
                 return response
             }
         }
     })
 
-    async fetchBuildId(): Promise<string> {
-        // if (this.buildId) {
-        //     return this.buildId
-        // }
-
-        return await this.requestManager
-            .schedule(
-                App.createRequest({
-                    url: `${this.baseUrl}/api/version`,
-                    method: 'GET'
-                }),
-                1
-            )
-            .then((res: Response) => {
-                const data: VersionResponse = JSON.parse(res.data ?? '{}')
-                if (data.buildId) {
-                    // this.buildId = data.buildId
-                    // return this.buildId
-                    return data.buildId
-                } else {
-                    throw new Error('Failed to fetch buildId')
-                }
-            })
-    }
-    async craftNextDataUrl(route: string, buildId?: string): Promise<string> {
-        return `${this.baseUrl}/_next/data/${buildId ?? await this.fetchBuildId()}/${route}`
-    }
-
-    async fetchNextData<T>(route: string, buildId?: string): Promise<T> {
+    private async fetchApi<T>(route: string): Promise<T> {
         const response = await this.requestManager.schedule(
             App.createRequest({
-                url: await this.craftNextDataUrl(route, buildId),
-                method: 'GET',
-                headers: {
-                    origin: this.baseUrl,
-                    referer: `${this.baseUrl}/`
-                }
+                url: `${this.apiUrl}/${route}`,
+                method: 'GET'
             }),
             1
         )
 
-        return JSON.parse(response.data ?? '{}') as T
+        let data: ApiResponse<T>
+        try {
+            data = JSON.parse(response.data ?? '') as ApiResponse<T>
+        } catch {
+            throw new Error('The API returned an invalid JSON response')
+        }
+        if (data?.success === false || data?.data == null) {
+            throw new Error(data?.message || 'The API returned no data')
+        }
+        return data.data
+    }
+
+    private async fetchManga(mangaId: string): Promise<MangaDetails> {
+        const data = await this.fetchApi<MangaResponse['data']>(
+            `titles/by-slug/${encodeURIComponent(mangaId)}?include=details`
+        )
+        return data.title
     }
 
     getMangaShareUrl(mangaId: string): string {
@@ -515,28 +515,20 @@ export abstract class MangaKBase
         Object.values(this.sections).forEach((sectionObj) => {
             sectionCallback(sectionObj.section)
         })
-        const buildId = await this.fetchBuildId()
-        const request = App.createRequest({
-            url: await this.craftNextDataUrl('home.json', buildId),
-            method: 'GET'
-        })
-
-        await this.requestManager.schedule(request, 1).then(async (res: Response) => {
-            const data: HomeResponse = JSON.parse(res.data ?? '{}')
-            const [hero, trending, popular, latest] = await Promise.all([
-                this.filterContent(data.pageProps.heroItems, buildId),
-                this.filterContent(data.pageProps.trendingItems, buildId),
-                this.filterContent(data.pageProps.popularItems, buildId),
-                this.filterContent(data.pageProps.latest.items, buildId)
-            ])
-            data.pageProps.heroItems = hero
-            data.pageProps.trendingItems = trending
-            data.pageProps.popularItems = popular
-            data.pageProps.latest.items = latest
-            Object.values(this.sections).forEach((sectionObj) => {
-                sectionObj.section.items = sectionObj.extractor(data.pageProps)
-                sectionCallback(sectionObj.section)
-            })
+        const data = await this.fetchApi<HomeResponse['data']>('titles/home')
+        const [hero, trending, popular, latest] = await Promise.all([
+            this.filterContent(data.hero),
+            this.filterContent(data.trending),
+            this.filterContent(data.popular),
+            this.filterContent(data.latest.items)
+        ])
+        data.hero = hero
+        data.trending = trending
+        data.popular = popular
+        data.latest.items = latest
+        Object.values(this.sections).forEach((sectionObj) => {
+            sectionObj.section.items = sectionObj.extractor(data)
+            sectionCallback(sectionObj.section)
         })
     }
     async getViewMoreItems(
@@ -551,36 +543,23 @@ export abstract class MangaKBase
         }
 
         const page = metadata?.page ?? 1
-        const urlBuilder = new URLBuilder(this.apiUrl)
-            .addPathComponent('titles')
+        const urlBuilder = new URLBuilder('titles')
             .addPathComponent('search')
             .addQueryParameter('page', page.toString())
             .addQueryParameter('limit', '24')
             .addQueryParameter('sort', sectionObj.viewMore.sort)
 
-        const response = await this.requestManager.schedule(
-            App.createRequest({
-                method: 'GET',
-                url: urlBuilder.build(),
-                headers: {
-                    origin: this.baseUrl,
-                    referer: `${this.baseUrl}/search`
-                }
-            }),
-            1
+        const data = await this.fetchApi<SearchResponse['data']>(
+            urlBuilder.build()
         )
-        const data: SearchResponse = JSON.parse(response.data ?? '{}')
-        if (response.status === 400) {
-            throw new Error(data.message || 'Unknown error.')
-        }
 
-        const pagination = data.data.pagination
-        const results = (await this.filterContent(data.data.items)).map((item) =>
+        const pagination = data.pagination
+        const results = (await this.filterContent(data.items)).map((item) =>
             App.createPartialSourceManga({
                 mangaId: item.slug,
                 title: item.name,
                 image: item.cover,
-                subtitle: item.latest_chapters[0]
+                subtitle: item.latest_chapters?.[0]
                     ? `Ch. ${item.latest_chapters[0].number}`
                     : item.status
             })
@@ -595,12 +574,11 @@ export abstract class MangaKBase
     }
 
     async getMangaDetails(mangaId: string): Promise<SourceManga> {
-        const data = await this.fetchNextData<MangaResponse>(`${mangaId}.json`)
-        const manga = data.pageProps.initialManga
+        const manga = await this.fetchManga(mangaId)
 
         const titles = [manga.name]
-        if ('altNames' in manga && manga.altNames) {
-            for (const altName of manga.altNames) {
+        if (manga.alt_names) {
+            for (const altName of manga.alt_names) {
                 if (!titles.includes(altName.name)) {
                     titles.push(altName.name)
                 }
@@ -609,7 +587,7 @@ export abstract class MangaKBase
 
         const tagSections: TagSection[] = []
 
-        if (manga.genres.length > 0) {
+        if (manga.genres?.length) {
             tagSections.push(
                 App.createTagSection({
                     id: 'genres',
@@ -624,7 +602,7 @@ export abstract class MangaKBase
             )
         }
 
-        if (manga.tags.length > 0) {
+        if (manga.tags?.length) {
             tagSections.push(
                 App.createTagSection({
                     id: 'tags',
@@ -639,7 +617,7 @@ export abstract class MangaKBase
             )
         }
 
-        if (manga.formats.length > 0) {
+        if (manga.formats?.length) {
             tagSections.push(
                 App.createTagSection({
                     id: 'formats',
@@ -669,17 +647,17 @@ export abstract class MangaKBase
             )
         }
 
-        if (manga.contentRating) {
+        if (manga.content_rating) {
             tagSections.push(
                 App.createTagSection({
                     id: 'contentRating',
                     label: 'Content Rating',
                     tags: [
                         App.createTag({
-                            id: manga.contentRating,
+                            id: manga.content_rating,
                             label:
-                                manga.contentRating.charAt(0).toUpperCase() +
-                                manga.contentRating.slice(1)
+                                manga.content_rating.charAt(0).toUpperCase() +
+                                manga.content_rating.slice(1)
                         })
                     ]
                 })
@@ -692,76 +670,47 @@ export abstract class MangaKBase
                 titles,
                 image: manga.cover,
                 author:
-                    manga.authors.length > 0
+                    manga.authors?.length
                         ? manga.authors.map((author) => author.name).join(', ')
                         : 'Unknown',
                 artist:
-                    manga.artists.length > 0
+                    manga.artists?.length
                         ? manga.artists.map((artist) => artist.name).join(', ')
                         : 'Unknown',
                 desc: manga.summary,
-                status: manga.status,
+                status: manga.status?.toLowerCase() ?? 'unknown',
                 tags: tagSections,
                 covers: [manga.cover]
             })
         })
     }
     async getChapters(mangaId: string): Promise<Chapter[]> {
-        const data = await this.fetchNextData<MangaResponse>(`${mangaId}.json`)
-        const manga = data.pageProps.initialManga
-
-        if (manga.chapters.length === 50) {
-            // Fetch the others from the chapter list endpoint
-            const chapterListResponse = await this.requestManager.schedule(
-                App.createRequest({
-                    method: 'GET',
-                    url: `${this.apiUrl}/titles/${data.pageProps.initialManga.id}/chapters`
-                }),
-                1
-            )
-            if (!chapterListResponse.data) {
-                throw new Error('Failed to fetch chapter list')
-            }
-            const chapterList: ChaptersResponse = JSON.parse(
-                chapterListResponse.data
-            )
-
-            let index = -1
-            return chapterList.data.chapters.map((chapter) => {
-                index++
-                return App.createChapter({
-                    id: chapter.slug,
-                    name: chapter.name,
-                    chapNum: chapter.number,
-                    time: new Date(chapter.updated_at),
-                    langCode: '🇬🇧'
-                })
-            })
-        }
-
-        let index = -1
-        return manga.chapters.map((chapter) => {
-            index++
-            return App.createChapter({
+        // Resolve persisted slugs to API IDs without exposing those IDs to Paperback.
+        const manga = await this.fetchManga(mangaId)
+        const data = await this.fetchApi<ChaptersResponse['data']>(
+            `titles/${encodeURIComponent(manga.id)}/chapters`
+        )
+        return resolveChapterNumbers(data.chapters).map(({ chapter, chapNum }) =>
+            App.createChapter({
                 id: chapter.slug,
                 name: chapter.name,
-                chapNum: chapter.number,
-                time: new Date(chapter.updatedAt),
+                chapNum,
+                time: new Date(chapter.updated_at),
                 langCode: '🇬🇧'
             })
-        })
+        )
     }
     async getChapterDetails(
         mangaId: string,
         chapterId: string
     ): Promise<ChapterDetails> {
-        const data = await this.fetchNextData<ChapterResponse>(
-            `${mangaId}/${chapterId}.json`
+        const data = await this.fetchApi<ChapterResponse['data']>(
+            `titles/by-slug/${encodeURIComponent(mangaId)}/chapters/${encodeURIComponent(chapterId)}?include=details`
         )
-        const chapter = data.pageProps.initialChapter
+        const chapter = data.chapter
 
         return App.createChapterDetails({
-            id: chapter.slug,
+            id: chapterId,
             mangaId,
             pages: chapter.images
         })
@@ -771,8 +720,7 @@ export abstract class MangaKBase
         metadata?: PaginationMetadata
     ): Promise<PagedResults> {
         const page = metadata?.page ?? 1
-        const urlBuilder = new URLBuilder(this.apiUrl)
-            .addPathComponent('titles')
+        const urlBuilder = new URLBuilder('titles')
             .addPathComponent('search')
             .addQueryParameter('page', page.toString())
             .addQueryParameter('limit', '24')
@@ -880,31 +828,19 @@ export abstract class MangaKBase
             )
         }
 
-        const response = await this.requestManager.schedule(
-            App.createRequest({
-                method: 'GET',
-                url: urlBuilder.build(),
-                headers: {
-                    origin: this.baseUrl,
-                    referer: `${this.baseUrl}/search`
-                }
-            }),
-            1
+        const data = await this.fetchApi<SearchResponse['data']>(
+            urlBuilder.build()
         )
-        const data: SearchResponse = JSON.parse(response.data ?? '{}')
-        if (response.status === 400) {
-            throw new Error(data.message || 'Unknown error.')
-        }
 
-        const pagination = data.data.pagination
+        const pagination = data.pagination
 
         // Because the native search endpoint does not match nicely
         // Therefore we do a second search pass using a local fuzzy search
-        const unsortedResults = (await this.filterContent(data.data.items)).map((item) => ({
+        const unsortedResults = (await this.filterContent(data.items)).map((item) => ({
             mangaId: item.slug,
             title: item.name,
             image: item.cover,
-            subtitle: item.latest_chapters[0]
+            subtitle: item.latest_chapters?.[0]
                 ? `Ch. ${item.latest_chapters[0].number}`
                 : item.status
         }))
@@ -912,9 +848,10 @@ export abstract class MangaKBase
             keys: ['title'],
             includeScore: true
         })
-        const results = fuse
-            .search(title ?? '')
-            .map((result) => App.createPartialSourceManga(result.item))
+        const results = (title
+            ? fuse.search(title).map((result) => result.item)
+            : unsortedResults
+        ).map((item) => App.createPartialSourceManga(item))
 
         return App.createPagedResults({
             results,
@@ -929,18 +866,9 @@ export abstract class MangaKBase
     async getSearchTags?(): Promise<TagSection[]> {
         const tagSections: TagSection[] = [...this.TAG_SECTIONS]
         /// Genres
-        const genresResponse = await this.requestManager.schedule(
-            App.createRequest({
-                method: 'GET',
-                url: `${this.apiUrl}/genres`
-            }),
-            1
-        )
-        const genresData: GenresResponse = JSON.parse(
-            genresResponse.data ?? '{}'
-        )
+        const genresData = await this.fetchApi<GenresResponse['data']>('genres')
         const genreTags: Tag[] = []
-        genresData.data.items.forEach((genre) => {
+        genresData.items.forEach((genre) => {
             // check if tag is already present in tagSections, skip it
             if (
                 tagSections.some((section) =>
