@@ -2437,7 +2437,7 @@ var _Sources = (() => {
     }
   ];
   var CONTENT_RATINGS = ["safe", "suggestive", "erotica", "pornographic"];
-  var BLOCKED_GENRES = ["adult", "mature", "hentai"];
+  var BLOCKED_GENRES = ["adult", "mature", "hentai", "smut", "yaoi", "yuri"];
   var MangaKBase = class {
     constructor() {
       this.stateManager = App.createSourceStateManager();
