@@ -220,7 +220,7 @@ const SEARCH_FIELDS = [
 ]
 
 const CONTENT_RATINGS = ['safe', 'suggestive', 'erotica', 'pornographic'] as const
-const BLOCKED_GENRES = ['adult', 'mature', 'hentai']
+const BLOCKED_GENRES = ['adult', 'mature', 'hentai', 'smut', 'yaoi', 'yuri']
 
 export abstract class MangaKBase
     implements
