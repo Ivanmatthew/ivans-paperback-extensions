@@ -2170,7 +2170,119 @@ var _Sources = (() => {
     plugins.forEach((plugin) => register(plugin));
   };
 
+  // SourceTemplates/MangaK/ChapterUtils.ts
+  var CHAPTER_LABEL_PATTERN = /^(?:(?:chapter|ch\.?|episode|ep\.?)[\s-]*)?(\d+(?:\.\d+)?)([.-]\d+(?:[.-]\d+)*)?(?=$|[\s:(_-])/i;
+  function numberBetween(lower, upper, position, chapterCount) {
+    const spacing = (upper - lower) / (chapterCount + 1);
+    const value = lower + spacing * position;
+    const rounded = Number(value.toPrecision(15));
+    return Math.abs(rounded - value) < spacing / 4 ? rounded : value;
+  }
+  function parseChapter(chapter) {
+    const label = chapter.name.trim().match(CHAPTER_LABEL_PATTERN) ?? chapter.slug.match(CHAPTER_LABEL_PATTERN);
+    const printedNumber = label?.[1];
+    const number = label ? Number(printedNumber) : chapter.number ?? 0;
+    const decimalPlaces = printedNumber?.split(".")[1]?.length ?? 0;
+    return {
+      chapter,
+      hasPrintedNumber: label !== null && Number.isFinite(number),
+      chapNum: Number.isFinite(number) ? number : 0,
+      // For "Chapter 5.1-2-3", the printed number is 5.1 and the parts are [2, 3].
+      compoundParts: label?.[2]?.slice(1).split(/[.-]/).map(Number) ?? [],
+      // A printed 5.1 leaves room up to 5.2; a printed 5.10 leaves room up to 5.11.
+      decimalIncrement: 10 ** -decimalPlaces
+    };
+  }
+  function placeCompoundChapters(entries) {
+    const numberedChapters = entries.filter((entry) => entry.hasPrintedNumber).sort((a, b) => a.chapNum - b.chapNum);
+    for (let groupStart = 0; groupStart < numberedChapters.length; ) {
+      const baseNumber = numberedChapters[groupStart].chapNum;
+      let groupEnd = groupStart + 1;
+      while (groupEnd < numberedChapters.length && numberedChapters[groupEnd].chapNum === baseNumber) {
+        groupEnd++;
+      }
+      const sameNumberChapters = numberedChapters.slice(groupStart, groupEnd);
+      const compoundChapters = sameNumberChapters.filter((entry) => entry.compoundParts.length > 0).sort((a, b) => {
+        const sharedPartCount = Math.min(a.compoundParts.length, b.compoundParts.length);
+        for (let index = 0; index < sharedPartCount; index++) {
+          const difference = a.compoundParts[index] - b.compoundParts[index];
+          if (difference) return difference;
+        }
+        return a.compoundParts.length - b.compoundParts.length;
+      });
+      const uniquePartLabels = [...new Set(compoundChapters.map((entry) => entry.compoundParts.join(".")))];
+      const positionByParts = new Map(
+        uniquePartLabels.map((parts, index) => [parts, index + 1])
+      );
+      const smallestIncrement = Math.min(...sameNumberChapters.map((entry) => entry.decimalIncrement));
+      const nextPrintedNumber = numberedChapters[groupEnd]?.chapNum ?? Infinity;
+      const upperBound = Math.min(baseNumber + smallestIncrement, nextPrintedNumber);
+      for (const entry of compoundChapters) {
+        const position = positionByParts.get(entry.compoundParts.join("."));
+        entry.chapNum = numberBetween(baseNumber, upperBound, position, uniquePartLabels.length);
+      }
+      groupStart = groupEnd;
+    }
+  }
+  function placeUnnumberedChapters(entries) {
+    const hasCompleteSequence = entries.every((entry) => Number.isFinite(entry.chapter.number));
+    const readingOrder = hasCompleteSequence ? [...entries].sort((a, b) => a.chapter.number - b.chapter.number) : [...entries].reverse();
+    for (let runStart = 0; runStart < readingOrder.length; ) {
+      if (readingOrder[runStart].hasPrintedNumber) {
+        runStart++;
+        continue;
+      }
+      let runEnd = runStart + 1;
+      while (runEnd < readingOrder.length && !readingOrder[runEnd].hasPrintedNumber) {
+        runEnd++;
+      }
+      const previousNumber = readingOrder[runStart - 1]?.chapNum;
+      const nextNumber = readingOrder[runEnd]?.chapNum;
+      if (previousNumber !== void 0 || nextNumber !== void 0) {
+        const lowerBound = previousNumber ?? nextNumber - 1;
+        const upperBound = nextNumber !== void 0 && nextNumber > lowerBound ? nextNumber : lowerBound + 1;
+        const unnumberedCount = runEnd - runStart;
+        for (let index = runStart; index < runEnd; index++) {
+          const position = index - runStart + 1;
+          readingOrder[index].chapNum = numberBetween(lowerBound, upperBound, position, unnumberedCount);
+        }
+      }
+      runStart = runEnd;
+    }
+  }
+  function resolveChapterNumbers(chapters) {
+    const entries = chapters.map(parseChapter);
+    placeCompoundChapters(entries);
+    placeUnnumberedChapters(entries);
+    return entries.map(({ chapter, chapNum }) => ({ chapter, chapNum }));
+  }
+
   // SourceTemplates/MangaK/MangaKBase.ts
+  var toShortDisplayDate = (dateString) => {
+    if (!dateString) return void 0;
+    const date = new Date(dateString);
+    if (isNaN(date.getTime())) return void 0;
+    const now = /* @__PURE__ */ new Date();
+    const diffInMs = now.getTime() - date.getTime();
+    const diffInMinutes = Math.floor(diffInMs / (1e3 * 60));
+    const diffInDays = Math.floor(diffInMinutes / (60 * 24));
+    if (diffInMinutes < 1) {
+      return "Just now";
+    } else if (diffInMinutes < 60) {
+      return `${diffInMinutes} minutes ago`;
+    } else if (diffInMinutes < 60 * 24) {
+      const hours = Math.floor(diffInMinutes / 60);
+      return `${hours} hour${hours > 1 ? "s" : ""} ago`;
+    } else if (diffInDays === 0) {
+      return "Today";
+    } else if (diffInDays === 1) {
+      return "Yesterday";
+    } else if (diffInDays < 7) {
+      return `${diffInDays} days ago`;
+    } else {
+      return date.toLocaleDateString(void 0, { month: "short", day: "numeric", year: "numeric" });
+    }
+  };
   var TAG_SECTIONS = [
     // <option value="newest">Recently Added</option><option value="popular">Most Followed</option><option value="rating">Highest Rating</option><option value="views_today">Most Viewed: Today</option><option value="views_7days">Most Viewed: 7 Days</option><option value="views_30days">Most Viewed: 30 Days</option><option value="views">Most Viewed: All Time</option><option value="chapters">Most Chapters</option><option value="alphabetical">A-Z</option>
     {
@@ -2329,12 +2441,10 @@ var _Sources = (() => {
   var MangaKBase = class {
     constructor() {
       this.stateManager = App.createSourceStateManager();
-      // Caching buildId is unfortunately not possible because the buildId regularly changes
-      // buildId: string | null = null
       this.sections = {
         hero: {
           extractor: (data) => {
-            return data.heroItems.map(
+            return data.hero.map(
               (item) => App.createPartialSourceManga({
                 mangaId: item.slug,
                 title: item.name,
@@ -2352,14 +2462,14 @@ var _Sources = (() => {
         },
         trending: {
           extractor: (data) => {
-            return data.trendingItems.map(
+            return data.trending.map(
               (item) => App.createPartialSourceManga({
                 mangaId: item.slug,
                 title: item.name,
                 image: item.cover,
                 subtitle: [
-                  item.displayRating ? `\u2B50 ${item.displayRating}` : void 0,
-                  item.displayViews ? `\u{1F525} ${item.displayViews}` : void 0
+                  item.rating != null ? `\u2B50 ${item.rating}` : void 0,
+                  (item.views ?? item.stats?.views) != null ? `\u{1F525} ${item.views ?? item.stats?.views}` : void 0
                 ].filter(Boolean).join(" ") || void 0
               })
             );
@@ -2376,12 +2486,12 @@ var _Sources = (() => {
         },
         popular: {
           extractor: (data) => {
-            return data.popularItems.map(
+            return data.popular.map(
               (item) => App.createPartialSourceManga({
                 mangaId: item.slug,
                 title: item.name,
                 image: item.cover,
-                subtitle: item.displayUpdatedShort
+                subtitle: toShortDisplayDate(item.updated_at) ?? void 0
               })
             );
           },
@@ -2402,7 +2512,7 @@ var _Sources = (() => {
                 mangaId: item.slug,
                 title: item.name,
                 image: item.cover,
-                subtitle: `${item.displayUpdatedShort} Ch. ${item.latestChapters[0]?.slug.split("-")[1] ?? "N/A"}`
+                subtitle: item.latest_chapters?.[0] ? item.latest_chapters[0].name : toShortDisplayDate(item.updated_at) ?? item.status
               })
             );
           },
@@ -2432,16 +2542,19 @@ var _Sources = (() => {
           interceptRequest: async (request) => {
             request.headers = {
               ...request.headers,
+              origin: this.baseUrl,
               referer: `${this.baseUrl}/`
             };
             return request;
           },
           interceptResponse: async (response) => {
-            if (response.status >= 400 && response.status < 500 || response.data && "success" in JSON.parse(response.data) && JSON.parse(response.data).success === false) {
-              const data = JSON.parse(response.data ?? "{}");
-              throw new Error(
-                data.message || `Request failed with status ${response.status}`
-              );
+            if (response.status >= 400) {
+              let message;
+              try {
+                message = JSON.parse(response.data ?? "{}").message;
+              } catch {
+              }
+              throw new Error(message || `Request failed with status ${response.status}`);
             }
             return response;
           }
@@ -2516,17 +2629,13 @@ var _Sources = (() => {
       const index = CONTENT_RATINGS.findIndex((option) => option === rating);
       return index < 0 ? CONTENT_RATINGS.length - 1 : index;
     }
-    // undefined = field absent (unknown, needs details), null = undetermined
-    rawContentRating(manga) {
-      return manga.contentRating !== void 0 ? manga.contentRating : manga.content_rating;
-    }
     isAllowed(manga, maximum, filterGenres) {
-      const rating = this.rawContentRating(manga);
+      const rating = manga.content_rating;
       if (rating != null) {
         const index = CONTENT_RATINGS.findIndex((option) => option === rating.toLowerCase());
         return (index < 0 ? CONTENT_RATINGS.length - 1 : index) <= maximum;
       }
-      if ((manga.isAdult ?? manga.is_adult) === true && maximum < 2) return false;
+      if (manga.is_adult === true && maximum < 2) return false;
       if (filterGenres && manga.genres?.some(
         (genre) => BLOCKED_GENRES.includes(genre.name.trim().toLowerCase()) || BLOCKED_GENRES.includes(genre.slug.trim().toLowerCase())
       )) {
@@ -2534,50 +2643,41 @@ var _Sources = (() => {
       }
       return true;
     }
-    async filterContent(items, buildId) {
+    async filterContent(items) {
       const maximum = await this.maximumContentRating();
       const filterGenres = await this.genreContentRatingFiltering();
       if (maximum >= CONTENT_RATINGS.length - 1 && !filterGenres) return items;
-      const needsDetails = (item) => this.rawContentRating(item) === void 0 || this.rawContentRating(item) === null && filterGenres && !item.genres;
-      const sharedBuildId = buildId ?? (items.some(needsDetails) ? await this.fetchBuildId() : void 0);
+      const needsDetails = (item) => item.content_rating === void 0 || item.content_rating === null && filterGenres && !item.genres;
       const allowed = await Promise.all(items.map(async (item) => {
-        const manga = needsDetails(item) ? (await this.fetchNextData(`${item.slug}.json`, sharedBuildId)).pageProps.initialManga : item;
+        const manga = needsDetails(item) ? await this.fetchManga(item.slug) : item;
         return this.isAllowed(manga, maximum, filterGenres);
       }));
       return items.filter((_, index) => allowed[index]);
     }
-    async fetchBuildId() {
-      return await this.requestManager.schedule(
+    async fetchApi(route) {
+      const response = await this.requestManager.schedule(
         App.createRequest({
-          url: `${this.baseUrl}/api/version`,
+          url: `${this.apiUrl}/${route}`,
           method: "GET"
         }),
         1
-      ).then((res) => {
-        const data = JSON.parse(res.data ?? "{}");
-        if (data.buildId) {
-          return data.buildId;
-        } else {
-          throw new Error("Failed to fetch buildId");
-        }
-      });
-    }
-    async craftNextDataUrl(route, buildId) {
-      return `${this.baseUrl}/_next/data/${buildId ?? await this.fetchBuildId()}/${route}`;
-    }
-    async fetchNextData(route, buildId) {
-      const response = await this.requestManager.schedule(
-        App.createRequest({
-          url: await this.craftNextDataUrl(route, buildId),
-          method: "GET",
-          headers: {
-            origin: this.baseUrl,
-            referer: `${this.baseUrl}/`
-          }
-        }),
-        1
       );
-      return JSON.parse(response.data ?? "{}");
+      let data;
+      try {
+        data = JSON.parse(response.data ?? "");
+      } catch {
+        throw new Error("The API returned an invalid JSON response");
+      }
+      if (data?.success === false || data?.data == null) {
+        throw new Error(data?.message || "The API returned no data");
+      }
+      return data.data;
+    }
+    async fetchManga(mangaId) {
+      const data = await this.fetchApi(
+        `titles/by-slug/${encodeURIComponent(mangaId)}?include=details`
+      );
+      return data.title;
     }
     getMangaShareUrl(mangaId) {
       return `${this.baseUrl}/${mangaId}`;
@@ -2586,27 +2686,20 @@ var _Sources = (() => {
       Object.values(this.sections).forEach((sectionObj) => {
         sectionCallback(sectionObj.section);
       });
-      const buildId = await this.fetchBuildId();
-      const request = App.createRequest({
-        url: await this.craftNextDataUrl("home.json", buildId),
-        method: "GET"
-      });
-      await this.requestManager.schedule(request, 1).then(async (res) => {
-        const data = JSON.parse(res.data ?? "{}");
-        const [hero, trending, popular, latest] = await Promise.all([
-          this.filterContent(data.pageProps.heroItems, buildId),
-          this.filterContent(data.pageProps.trendingItems, buildId),
-          this.filterContent(data.pageProps.popularItems, buildId),
-          this.filterContent(data.pageProps.latest.items, buildId)
-        ]);
-        data.pageProps.heroItems = hero;
-        data.pageProps.trendingItems = trending;
-        data.pageProps.popularItems = popular;
-        data.pageProps.latest.items = latest;
-        Object.values(this.sections).forEach((sectionObj) => {
-          sectionObj.section.items = sectionObj.extractor(data.pageProps);
-          sectionCallback(sectionObj.section);
-        });
+      const data = await this.fetchApi("titles/home");
+      const [hero, trending, popular, latest] = await Promise.all([
+        this.filterContent(data.hero),
+        this.filterContent(data.trending),
+        this.filterContent(data.popular),
+        this.filterContent(data.latest.items)
+      ]);
+      data.hero = hero;
+      data.trending = trending;
+      data.popular = popular;
+      data.latest.items = latest;
+      Object.values(this.sections).forEach((sectionObj) => {
+        sectionObj.section.items = sectionObj.extractor(data);
+        sectionCallback(sectionObj.section);
       });
     }
     async getViewMoreItems(homepageSectionId, metadata) {
@@ -2617,29 +2710,17 @@ var _Sources = (() => {
         throw new Error("Invalid homepage section ID");
       }
       const page = metadata?.page ?? 1;
-      const urlBuilder = new URLBuilder(this.apiUrl).addPathComponent("titles").addPathComponent("search").addQueryParameter("page", page.toString()).addQueryParameter("limit", "24").addQueryParameter("sort", sectionObj.viewMore.sort);
-      const response = await this.requestManager.schedule(
-        App.createRequest({
-          method: "GET",
-          url: urlBuilder.build(),
-          headers: {
-            origin: this.baseUrl,
-            referer: `${this.baseUrl}/search`
-          }
-        }),
-        1
+      const urlBuilder = new URLBuilder("titles").addPathComponent("search").addQueryParameter("page", page.toString()).addQueryParameter("limit", "24").addQueryParameter("sort", sectionObj.viewMore.sort);
+      const data = await this.fetchApi(
+        urlBuilder.build()
       );
-      const data = JSON.parse(response.data ?? "{}");
-      if (response.status === 400) {
-        throw new Error(data.message || "Unknown error.");
-      }
-      const pagination = data.data.pagination;
-      const results = (await this.filterContent(data.data.items)).map(
+      const pagination = data.pagination;
+      const results = (await this.filterContent(data.items)).map(
         (item) => App.createPartialSourceManga({
           mangaId: item.slug,
           title: item.name,
           image: item.cover,
-          subtitle: item.latest_chapters[0] ? `Ch. ${item.latest_chapters[0].number}` : item.status
+          subtitle: item.latest_chapters?.[0] ? `Ch. ${item.latest_chapters[0].number}` : item.status
         })
       );
       return App.createPagedResults({
@@ -2648,18 +2729,17 @@ var _Sources = (() => {
       });
     }
     async getMangaDetails(mangaId) {
-      const data = await this.fetchNextData(`${mangaId}.json`);
-      const manga = data.pageProps.initialManga;
+      const manga = await this.fetchManga(mangaId);
       const titles = [manga.name];
-      if ("altNames" in manga && manga.altNames) {
-        for (const altName of manga.altNames) {
+      if (manga.alt_names) {
+        for (const altName of manga.alt_names) {
           if (!titles.includes(altName.name)) {
             titles.push(altName.name);
           }
         }
       }
       const tagSections = [];
-      if (manga.genres.length > 0) {
+      if (manga.genres?.length) {
         tagSections.push(
           App.createTagSection({
             id: "genres",
@@ -2673,7 +2753,7 @@ var _Sources = (() => {
           })
         );
       }
-      if (manga.tags.length > 0) {
+      if (manga.tags?.length) {
         tagSections.push(
           App.createTagSection({
             id: "tags",
@@ -2687,7 +2767,7 @@ var _Sources = (() => {
           })
         );
       }
-      if (manga.formats.length > 0) {
+      if (manga.formats?.length) {
         tagSections.push(
           App.createTagSection({
             id: "formats",
@@ -2715,15 +2795,15 @@ var _Sources = (() => {
           })
         );
       }
-      if (manga.contentRating) {
+      if (manga.content_rating) {
         tagSections.push(
           App.createTagSection({
             id: "contentRating",
             label: "Content Rating",
             tags: [
               App.createTag({
-                id: manga.contentRating,
-                label: manga.contentRating.charAt(0).toUpperCase() + manga.contentRating.slice(1)
+                id: manga.content_rating,
+                label: manga.content_rating.charAt(0).toUpperCase() + manga.content_rating.slice(1)
               })
             ]
           })
@@ -2734,70 +2814,44 @@ var _Sources = (() => {
         mangaInfo: App.createMangaInfo({
           titles,
           image: manga.cover,
-          author: manga.authors.length > 0 ? manga.authors.map((author) => author.name).join(", ") : "Unknown",
-          artist: manga.artists.length > 0 ? manga.artists.map((artist) => artist.name).join(", ") : "Unknown",
+          author: manga.authors?.length ? manga.authors.map((author) => author.name).join(", ") : "Unknown",
+          artist: manga.artists?.length ? manga.artists.map((artist) => artist.name).join(", ") : "Unknown",
           desc: manga.summary,
-          status: manga.status,
+          status: manga.status?.toLowerCase() ?? "unknown",
           tags: tagSections,
           covers: [manga.cover]
         })
       });
     }
     async getChapters(mangaId) {
-      const data = await this.fetchNextData(`${mangaId}.json`);
-      const manga = data.pageProps.initialManga;
-      if (manga.chapters.length === 50) {
-        const chapterListResponse = await this.requestManager.schedule(
-          App.createRequest({
-            method: "GET",
-            url: `${this.apiUrl}/titles/${data.pageProps.initialManga.id}/chapters`
-          }),
-          1
-        );
-        if (!chapterListResponse.data) {
-          throw new Error("Failed to fetch chapter list");
-        }
-        const chapterList = JSON.parse(
-          chapterListResponse.data
-        );
-        let index2 = -1;
-        return chapterList.data.chapters.map((chapter) => {
-          index2++;
-          return App.createChapter({
-            id: chapter.slug,
-            name: chapter.name,
-            chapNum: chapter.number,
-            time: new Date(chapter.updated_at),
-            langCode: "\u{1F1EC}\u{1F1E7}"
-          });
-        });
-      }
-      let index = -1;
-      return manga.chapters.map((chapter) => {
-        index++;
-        return App.createChapter({
+      const manga = await this.fetchManga(mangaId);
+      const data = await this.fetchApi(
+        `titles/${encodeURIComponent(manga.id)}/chapters`
+      );
+      return resolveChapterNumbers(data.chapters).map(
+        ({ chapter, chapNum }) => App.createChapter({
           id: chapter.slug,
           name: chapter.name,
-          chapNum: chapter.number,
-          time: new Date(chapter.updatedAt),
+          chapNum,
+          time: new Date(chapter.updated_at),
           langCode: "\u{1F1EC}\u{1F1E7}"
-        });
-      });
+        })
+      );
     }
     async getChapterDetails(mangaId, chapterId) {
-      const data = await this.fetchNextData(
-        `${mangaId}/${chapterId}.json`
+      const data = await this.fetchApi(
+        `titles/by-slug/${encodeURIComponent(mangaId)}/chapters/${encodeURIComponent(chapterId)}?include=details`
       );
-      const chapter = data.pageProps.initialChapter;
+      const chapter = data.chapter;
       return App.createChapterDetails({
-        id: chapter.slug,
+        id: chapterId,
         mangaId,
         pages: chapter.images
       });
     }
     async getSearchResults(query, metadata) {
       const page = metadata?.page ?? 1;
-      const urlBuilder = new URLBuilder(this.apiUrl).addPathComponent("titles").addPathComponent("search").addQueryParameter("page", page.toString()).addQueryParameter("limit", "24");
+      const urlBuilder = new URLBuilder("titles").addPathComponent("search").addQueryParameter("page", page.toString()).addQueryParameter("limit", "24");
       const tagSectionsById = this.TAG_SECTIONS.reduce(
         (sections, section) => {
           sections[section.id] = new Set(
@@ -2878,33 +2932,21 @@ var _Sources = (() => {
           encodeURIComponent(title.slice(0, 50))
         );
       }
-      const response = await this.requestManager.schedule(
-        App.createRequest({
-          method: "GET",
-          url: urlBuilder.build(),
-          headers: {
-            origin: this.baseUrl,
-            referer: `${this.baseUrl}/search`
-          }
-        }),
-        1
+      const data = await this.fetchApi(
+        urlBuilder.build()
       );
-      const data = JSON.parse(response.data ?? "{}");
-      if (response.status === 400) {
-        throw new Error(data.message || "Unknown error.");
-      }
-      const pagination = data.data.pagination;
-      const unsortedResults = (await this.filterContent(data.data.items)).map((item) => ({
+      const pagination = data.pagination;
+      const unsortedResults = (await this.filterContent(data.items)).map((item) => ({
         mangaId: item.slug,
         title: item.name,
         image: item.cover,
-        subtitle: item.latest_chapters[0] ? `Ch. ${item.latest_chapters[0].number}` : item.status
+        subtitle: item.latest_chapters?.[0] ? `Ch. ${item.latest_chapters[0].number}` : item.status
       }));
       const fuse = new Fuse(unsortedResults, {
         keys: ["title"],
         includeScore: true
       });
-      const results = fuse.search(title ?? "").map((result) => App.createPartialSourceManga(result.item));
+      const results = (title ? fuse.search(title).map((result) => result.item) : unsortedResults).map((item) => App.createPartialSourceManga(item));
       return App.createPagedResults({
         results,
         metadata: pagination.has_next ? {
@@ -2915,18 +2957,9 @@ var _Sources = (() => {
     }
     async getSearchTags() {
       const tagSections = [...this.TAG_SECTIONS];
-      const genresResponse = await this.requestManager.schedule(
-        App.createRequest({
-          method: "GET",
-          url: `${this.apiUrl}/genres`
-        }),
-        1
-      );
-      const genresData = JSON.parse(
-        genresResponse.data ?? "{}"
-      );
+      const genresData = await this.fetchApi("genres");
       const genreTags = [];
-      genresData.data.items.forEach((genre) => {
+      genresData.items.forEach((genre) => {
         if (tagSections.some(
           (section) => section.tags.some((tag) => tag.id === genre.slug)
         )) {
@@ -2962,7 +2995,7 @@ var _Sources = (() => {
   // src/MangaK/MangaK.ts
   var DOMAIN = "https://mangak.io";
   var MangaKInfo = {
-    version: "0.3.2",
+    version: "0.3.3",
     name: "MangaK",
     description: "Extension that pulls manga from MangaK",
     author: "IvanMatthew",
